@@ -1,0 +1,290 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v3
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          J=app/src/main/java/com/myshot
+          mkdir -p $J app/src/main/res/xml
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.myshot'
+            compileSdk 34
+            defaultConfig { applicationId 'com.myshot'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+            <application android:label="MyShot" android:icon="@android:drawable/ic_menu_camera">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".CaptureService" android:foregroundServiceType="mediaProjection"/>
+              <service android:name=".ShotService" android:exported="true"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/xml/acc.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canTakeScreenshot="true"/>
+          EOF
+
+          cat > $J/Util.java <<'EOF'
+          package com.myshot;
+          import android.content.*;
+          import android.graphics.*;
+          import android.media.MediaScannerConnection;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.view.*;
+          import android.widget.*;
+          import java.io.*;
+
+          class Util {
+            static void toast(Context c, String s) { Toast.makeText(c, s, Toast.LENGTH_SHORT).show(); }
+
+            static void save(Context c, Bitmap b) {
+              String name = "MyShot_" + System.currentTimeMillis() + ".png";
+              try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                  v.put(MediaStore.MediaColumns.MIME_TYPE, "image/png");
+                  v.put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/MyShot");
+                  Uri u = c.getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                  try (OutputStream o = c.getContentResolver().openOutputStream(u)) {
+                    b.compress(Bitmap.CompressFormat.PNG, 100, o);
+                  }
+                } else {
+                  File d = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "MyShot");
+                  d.mkdirs();
+                  File f = new File(d, name);
+                  try (OutputStream o = new FileOutputStream(f)) { b.compress(Bitmap.CompressFormat.PNG, 100, o); }
+                  MediaScannerConnection.scanFile(c, new String[]{f.getPath()}, null, null);
+                }
+                toast(c, "Screenshot saved ✅");
+              } catch (Exception e) { toast(c, "Save fail: " + e.getMessage()); }
+            }
+
+            static View button(Context c, int type, Runnable onTap) {
+              final WindowManager wm = (WindowManager) c.getSystemService(Context.WINDOW_SERVICE);
+              final TextView t = new TextView(c);
+              t.setText("📸"); t.setTextSize(28); t.setPadding(24, 18, 24, 18);
+              t.setBackgroundColor(0x88000000);
+              final WindowManager.LayoutParams p = new WindowManager.LayoutParams(-2, -2, type,
+                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+              t.setOnTouchListener(new View.OnTouchListener() {
+                float dx, dy; int sx, sy; boolean moved;
+                public boolean onTouch(View v, MotionEvent e) {
+                  if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    dx = e.getRawX(); dy = e.getRawY(); sx = p.x; sy = p.y; moved = false;
+                  } else if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    float mx = e.getRawX() - dx, my = e.getRawY() - dy;
+                    if (Math.abs(mx) + Math.abs(my) > 20) moved = true;
+                    if (moved) { p.x = sx + (int) mx; p.y = sy + (int) my; wm.updateViewLayout(t, p); }
+                  } else if (e.getAction() == MotionEvent.ACTION_UP && !moved) onTap.run();
+                  return true;
+                }
+              });
+              wm.addView(t, p);
+              return t;
+            }
+          }
+          EOF
+
+          cat > $J/ShotService.java <<'EOF'
+          package com.myshot;
+          import android.accessibilityservice.AccessibilityService;
+          import android.graphics.Bitmap;
+          import android.os.*;
+          import android.view.*;
+          import android.view.accessibility.AccessibilityEvent;
+
+          public class ShotService extends AccessibilityService {
+            View btn;
+            protected void onServiceConnected() {
+              if (Build.VERSION.SDK_INT >= 30)
+                btn = Util.button(this, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, this::shoot);
+            }
+            void shoot() {
+              if (Build.VERSION.SDK_INT < 30) return;
+              btn.setVisibility(View.INVISIBLE);
+              new Handler(Looper.getMainLooper()).postDelayed(() ->
+                takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(), new TakeScreenshotCallback() {
+                  public void onSuccess(ScreenshotResult r) {
+                    Bitmap b = Bitmap.wrapHardwareBuffer(r.getHardwareBuffer(), r.getColorSpace())
+                        .copy(Bitmap.Config.ARGB_8888, false);
+                    r.getHardwareBuffer().close();
+                    btn.setVisibility(View.VISIBLE);
+                    Util.save(ShotService.this, b);
+                  }
+                  public void onFailure(int code) {
+                    btn.setVisibility(View.VISIBLE);
+                    Util.toast(ShotService.this, "Screenshot nahi hua (code " + code + ")");
+                  }
+                }), 200);
+            }
+            public void onDestroy() {
+              if (btn != null) ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(btn);
+              super.onDestroy();
+            }
+            public void onAccessibilityEvent(AccessibilityEvent e) {}
+            public void onInterrupt() {}
+          }
+          EOF
+
+          cat > $J/CaptureService.java <<'EOF'
+          package com.myshot;
+          import android.app.*;
+          import android.content.*;
+          import android.content.res.Configuration;
+          import android.graphics.*;
+          import android.hardware.display.*;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import android.view.*;
+
+          public class CaptureService extends Service {
+            MediaProjection mp; VirtualDisplay vd; ImageReader reader; View btn;
+            public IBinder onBind(Intent i) { return null; }
+
+            public int onStartCommand(Intent i, int flags, int id) {
+              if (i == null || mp != null) return START_NOT_STICKY;
+              Notification.Builder n;
+              if (Build.VERSION.SDK_INT >= 26) {
+                getSystemService(NotificationManager.class).createNotificationChannel(
+                    new NotificationChannel("s", "MyShot", NotificationManager.IMPORTANCE_LOW));
+                n = new Notification.Builder(this, "s");
+              } else n = new Notification.Builder(this);
+              Notification note = n.setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle("MyShot chal raha hai").build();
+              if (Build.VERSION.SDK_INT >= 29) startForeground(1, note, 32); else startForeground(1, note);
+              mp = ((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE))
+                  .getMediaProjection(Activity.RESULT_OK, (Intent) i.getParcelableExtra("data"));
+              setup();
+              int type = Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                  : WindowManager.LayoutParams.TYPE_PHONE;
+              btn = Util.button(this, type, this::shoot);
+              return START_NOT_STICKY;
+            }
+
+            void setup() {
+              DisplayMetrics m = new DisplayMetrics();
+              ((WindowManager) getSystemService(WINDOW_SERVICE)).getDefaultDisplay().getRealMetrics(m);
+              ImageReader old = reader;
+              reader = ImageReader.newInstance(m.widthPixels, m.heightPixels, PixelFormat.RGBA_8888, 2);
+              if (vd == null) vd = mp.createVirtualDisplay("shot", m.widthPixels, m.heightPixels, m.densityDpi,
+                  DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+              else { vd.resize(m.widthPixels, m.heightPixels, m.densityDpi); vd.setSurface(reader.getSurface()); }
+              if (old != null) old.close();
+            }
+
+            public void onConfigurationChanged(Configuration c) { if (mp != null) setup(); }
+
+            void shoot() {
+              Image x;
+              while ((x = reader.acquireNextImage()) != null) x.close();
+              btn.setVisibility(View.INVISIBLE);
+              new Handler(Looper.getMainLooper()).postDelayed(() -> {
+                try (Image img = reader.acquireLatestImage()) {
+                  Image.Plane p = img.getPlanes()[0];
+                  Bitmap b = Bitmap.createBitmap(p.getRowStride() / p.getPixelStride(), img.getHeight(), Bitmap.Config.ARGB_8888);
+                  b.copyPixelsFromBuffer(p.getBuffer());
+                  Util.save(this, Bitmap.createBitmap(b, 0, 0, img.getWidth(), img.getHeight()));
+                } catch (Exception e) { Util.toast(this, "Dobara try karo"); }
+                btn.setVisibility(View.VISIBLE);
+              }, 300);
+            }
+
+            public void onDestroy() {
+              if (btn != null) ((WindowManager) getSystemService(WINDOW_SERVICE)).removeView(btn);
+              if (vd != null) vd.release();
+              if (mp != null) mp.stop();
+              super.onDestroy();
+            }
+          }
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.myshot;
+          import android.app.Activity;
+          import android.content.*;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            public void onCreate(Bundle s) {
+              super.onCreate(s);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(LinearLayout.VERTICAL); l.setPadding(48, 96, 48, 48);
+              add(l, "Start 📸", this::start);
+              add(l, "Stop", () -> {
+                if (Build.VERSION.SDK_INT >= 30) {
+                  Util.toast(this, "Accessibility mein MyShot off karo");
+                  startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                } else stopService(new Intent(this, CaptureService.class));
+              });
+              add(l, "Battery settings 🔋", () ->
+                  startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)));
+              setContentView(l);
+              if (Build.VERSION.SDK_INT < 29)
+                requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, 2);
+            }
+            void add(LinearLayout l, String text, Runnable r) {
+              Button b = new Button(this);
+              b.setText(text); b.setOnClickListener(v -> r.run()); l.addView(b);
+            }
+            void start() {
+              if (Build.VERSION.SDK_INT >= 30) {
+                Util.toast(this, "MyShot ko ON karo");
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+              } else if (!Settings.canDrawOverlays(this)) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+              } else startActivityForResult(((MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE))
+                  .createScreenCaptureIntent(), 1);
+            }
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (req != 1 || res != RESULT_OK) return;
+              Intent i = new Intent(this, CaptureService.class).putExtra("data", data);
+              if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+              moveTaskToBack(true);
+            }
+          }
+          EOF
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyShot-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
